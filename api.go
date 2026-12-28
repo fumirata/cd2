@@ -252,8 +252,28 @@ func toMap(m proto.Message) map[string]any {
 	return out
 }
 
-// describe writes the definition of a method and every type it uses.
+// listMethods writes a line for each method containing word.
+func (a *API) listMethods(w io.Writer, word string) {
+	for i := range a.methods().Len() {
+		m := a.methods().Get(i)
+		if strings.Contains(strings.ToLower(string(m.Name())), strings.ToLower(word)) {
+			fmt.Fprintf(w, "%s\t%s\n", m.Name(), strings.TrimSpace(strings.Join(comment(m), "")))
+		}
+	}
+}
+
+// describe writes how to call a method, and the definition of the method and
+// every type it uses.
 func (a *API) describe(w io.Writer, m protoreflect.MethodDescriptor) {
+	yes := ""
+	if risky.MatchString(string(m.Name())) {
+		yes = "[-y] "
+	}
+	fmt.Fprintf(w, "usage: cd2 api %s%s", yes, m.Name())
+	for i := range m.Input().Fields().Len() {
+		fmt.Fprintf(w, " %s=...", m.Input().Fields().Get(i).Name())
+	}
+	fmt.Fprint(w, "\n\n")
 	a.printSource(w, m)
 	seen := map[protoreflect.FullName]bool{}
 	var visit func(d protoreflect.Descriptor)

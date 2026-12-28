@@ -1,23 +1,20 @@
-// Command cd2 is a command line client for the whole CloudDrive2 gRPC API.
+// Command cd2 works with CloudDrive2 drives from the command line.
 package main
 
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"iter"
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type usageError string
@@ -25,21 +22,18 @@ type usageError string
 func (e usageError) Error() string { return string(e) }
 
 func usage(w io.Writer) {
-	fmt.Fprint(w, "cd2 - CloudDrive2 command line client\n\nCommands (--json prints the full reply):\n")
-	line := func(synopsis, help string) { fmt.Fprintf(w, "  %-42s %s\n", synopsis, help) }
+	fmt.Fprint(w, "usage: cd2 COMMAND [OPTION]... [ARGUMENT]...\n\n")
 	for _, c := range commands {
-		line(c.name+" "+c.args, c.help)
+		fmt.Fprintf(w, "  %-34s %s\n", c.synopsis(), c.help)
 	}
-	line("get FILE [LOCALDIR]", "download a file")
-	line("put LOCALFILE DIR", "upload a file and wait until it is stored")
-	line("url FILE", "print a download URL")
-	line("--version", "show the version of cd2 itself")
 	fmt.Fprint(w, `
-Any API method:
-  api [WORD]                                 list methods, or those containing WORD
-  api METHOD                                 show a method and its fields
-  METHOD [field=value]...                    call it; a.b=value sets a nested field
-  METHOD -                                   call it with JSON from standard input
+  cd2 COMMAND --help                 show the options of a command
+  cd2 api METHOD --help              show the fields of an API method
+  cd2 --version                      show the version
+
+Paths on a drive are full paths, such as /115open/folder/file.
+Commands print nothing when they succeed, unless they have something to show.
+Exit status: 0 success, 1 failure, 2 wrong usage.
 
 Environment:
   CD2_SERVER                    [http[s]://]host:port (default 127.0.0.1:19798)
@@ -49,153 +43,119 @@ Environment:
 }
 
 func run(ctx context.Context, argv []string, in io.Reader, out io.Writer) error {
-	if len(argv) == 0 || argv[0] == "help" || argv[0] == "-h" || argv[0] == "--help" {
+	if len(argv) == 0 {
+		return usageError("missing command")
+	}
+	switch argv[0] {
+	case "--help", "-h":
 		usage(out)
 		return nil
-	}
-	if argv[0] == "--version" {
+	case "--version":
 		info, _ := debug.ReadBuildInfo()
 		fmt.Fprintln(out, "cd2", info.Main.Version)
 		return nil
+	}
+	var group []string
+	for _, c := range commands {
+		words := strings.Fields(c.name) // "token ls" is a command of two words
+		if len(argv) >= len(words) && slices.Equal(argv[:len(words)], words) {
+			if err := c.start(ctx, argv[len(words):], in, out); err != nil {
+				return fmt.Errorf("%s: %w", c.name, explain(err))
+			}
+			return nil
+		}
+		if words[0] == argv[0] {
+			group = append(group, "cd2 "+c.synopsis())
+		}
+	}
+	if group == nil {
+		return usageError("unknown command: " + argv[0])
+	}
+	help := "usage: " + strings.Join(group, "\n       ")
+	if len(argv) > 1 && (argv[1] == "--help" || argv[1] == "-h") {
+		fmt.Fprintln(out, help)
+		return nil
+	}
+	return usageError(help)
+}
+
+func (c *command) start(ctx context.Context, argv []string, in io.Reader, out io.Writer) error {
+	opts, args, err := parse(c.opts, argv)
+	if err != nil {
+		return err
+	}
+	if opts["help"] && (c.name != "api" || len(args) == 0) {
+		c.usage(out)
+		return nil
+	}
+	if len(args) < c.min && !opts["list"] || c.max >= 0 && len(args) > c.max {
+		return usageError("usage: cd2 " + c.synopsis())
 	}
 	api, err := loadAPI()
 	if err != nil {
 		return err
 	}
-	name, args := argv[0], argv[1:]
-	if name == "api" {
-		return api.list(out, strings.Join(args, " "))
-	}
-
-	// Build the request before connecting, so mistakes show up at once.
-	var action func(context.Context) error
-	if c := findCommand(name); c != nil {
-		action, err = api.command(c, args, out)
-	} else if m := api.method(name); m != nil {
-		action, err = api.raw(m, args, in, out)
-	} else {
-		action, err = api.transfer(name, args, out)
-	}
-	if err != nil {
-		return err
-	}
-	if ctx, err = api.connect(ctx); err != nil {
-		return err
-	}
-	defer api.conn.Close()
-	return action(ctx)
-}
-
-// list prints one method in full, or a line for each method containing word.
-func (a *API) list(w io.Writer, word string) error {
-	if m := a.method(word); m != nil {
-		a.describe(w, m)
-		return nil
-	}
-	found := false
-	for i := range a.methods().Len() {
-		m := a.methods().Get(i)
-		if strings.Contains(strings.ToLower(string(m.Name())), strings.ToLower(word)) {
-			found = true
-			fmt.Fprintf(w, "%-36s%s\n", m.Name(), strings.Join(comment(m), ""))
-		}
-	}
-	if !found {
-		return usageError("no method contains " + word)
-	}
-	return nil
-}
-
-func (a *API) command(c *command, args []string, out io.Writer) (func(context.Context) error, error) {
-	m := a.method(c.method)
-	pairs, asJSON, err := c.parse(args, func(field string) bool {
-		f := findField(m.Input(), field)
-		return f != nil && f.Kind() == protoreflect.BoolKind
-	})
-	if err != nil {
-		return nil, err
-	}
-	req, err := newRequest(m.Input(), pairs)
-	if err != nil {
-		return nil, err
-	}
-	return func(ctx context.Context) error {
-		items := []any{}
-		err := a.call(ctx, m, single(req), func(r proto.Message) error {
-			if c.list == "" {
-				return printJSON(out, toMap(r), "  ")
-			}
-			more, _ := toMap(r)[c.list].([]any)
-			items = append(items, more...)
-			return nil
-		})
-		if err != nil || c.list == "" {
+	if !opts["help"] && !opts["list"] { // these only read the API definition
+		if ctx, err = api.connect(ctx); err != nil {
 			return err
 		}
-		if asJSON {
-			return printJSON(out, items, "  ")
-		}
-		for _, item := range items {
-			fmt.Fprintln(out, c.row(item))
-		}
-		return nil
-	}, nil
+		defer api.conn.Close()
+	}
+	return c.run(&call{ctx, api, opts, args, in, out})
 }
 
-// raw calls any method. Streamed replies are printed one per line as they come.
-func (a *API) raw(m protoreflect.MethodDescriptor, args []string, in io.Reader, out io.Writer) (func(context.Context) error, error) {
-	var reqs iter.Seq2[proto.Message, error]
-	if len(args) == 1 && args[0] == "-" {
-		reqs = jsonRequests(m.Input(), in)
-	} else {
-		req, err := newRequest(m.Input(), args)
-		if err != nil {
-			return nil, err
+// parse separates options from arguments. spec lists options as "long" or
+// "s,long". Options may be combined (-rf) and may follow arguments; "--" ends
+// them.
+func parse(spec string, argv []string) (opts map[string]bool, args []string, err error) {
+	names := map[string]string{}
+	for _, o := range strings.Fields(spec + " h,help") {
+		short, long, ok := strings.Cut(o, ",")
+		if ok {
+			names["-"+short] = long
+		} else {
+			long = short
 		}
-		reqs = single(req)
+		names["--"+long] = long
 	}
-	indent := "  "
-	if m.IsStreamingServer() {
-		indent = ""
+	opts = map[string]bool{}
+	for i, arg := range argv {
+		if arg == "--" {
+			return opts, append(args, argv[i+1:]...), nil
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			args = append(args, arg)
+			continue
+		}
+		given := []string{arg}
+		if !strings.HasPrefix(arg, "--") {
+			given = nil
+			for _, r := range arg[1:] {
+				given = append(given, "-"+string(r))
+			}
+		}
+		for _, g := range given {
+			long, ok := names[g]
+			if !ok {
+				return nil, nil, usageError("unknown option: " + g)
+			}
+			opts[long] = true
+		}
 	}
-	return func(ctx context.Context) error {
-		return a.call(ctx, m, reqs, func(r proto.Message) error { return printJSON(out, toMap(r), indent) })
-	}, nil
+	return opts, args, nil
 }
 
-func (a *API) transfer(name string, args []string, out io.Writer) (func(context.Context) error, error) {
-	var f func(ctx context.Context) (string, error)
-	switch {
-	case name == "url" && len(args) == 1:
-		f = func(ctx context.Context) (string, error) { u, _, err := a.link(ctx, args[0]); return u, err }
-	case name == "get" && (len(args) == 1 || len(args) == 2):
-		f = func(ctx context.Context) (string, error) { return a.get(ctx, args[0], append(args, ".")[1]) }
-	case name == "put" && len(args) == 2:
-		f = func(ctx context.Context) (string, error) { return a.put(ctx, args[0], args[1]) }
-	case name == "url" || name == "get" || name == "put":
-		return nil, usageError("wrong number of arguments for " + name)
-	default:
-		return nil, usageError("unknown command or method: " + name)
-	}
-	for _, s := range args {
-		if s == "" {
-			return nil, usageError("empty argument")
-		}
-	}
-	return func(ctx context.Context) error {
-		s, err := f(ctx)
-		if err == nil {
-			fmt.Fprintln(out, s)
-		}
+// explain turns a gRPC error into a plain message.
+func explain(err error) error {
+	s, ok := status.FromError(err)
+	if !ok {
 		return err
-	}, nil
-}
-
-func printJSON(w io.Writer, v any, indent string) error {
-	e := json.NewEncoder(w)
-	e.SetEscapeHTML(false)
-	e.SetIndent("", indent)
-	return e.Encode(v)
+	}
+	hint := map[codes.Code]string{
+		codes.Unavailable:     "cannot reach CloudDrive2",
+		codes.Unauthenticated: "not authorized, check CD2_TOKEN",
+	}[s.Code()]
+	return fmt.Errorf("%s: %s", cmp.Or(hint, s.Code().String()), s.Message())
 }
 
 func main() {
@@ -208,17 +168,10 @@ func main() {
 	if ctx.Err() != nil {
 		os.Exit(130)
 	}
+	fmt.Fprintln(os.Stderr, "cd2:", err)
 	if u := usageError(""); errors.As(err, &u) {
-		fmt.Fprintf(os.Stderr, "ERROR: %s\nRun 'cd2 help' for usage.\n", u)
+		fmt.Fprintln(os.Stderr, "Try 'cd2 --help' or 'cd2 COMMAND --help'.")
 		os.Exit(2)
 	}
-	if s, ok := status.FromError(err); ok {
-		hint := map[codes.Code]string{
-			codes.Unavailable:     "cannot reach CloudDrive2",
-			codes.Unauthenticated: "not authorized, check CD2_TOKEN",
-		}[s.Code()]
-		err = fmt.Errorf("%s: %s", cmp.Or(hint, s.Code().String()), s.Message())
-	}
-	fmt.Fprintln(os.Stderr, "ERROR:", err)
 	os.Exit(1)
 }

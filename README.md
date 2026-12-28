@@ -9,7 +9,7 @@ CloudDrive2 的命令列工具。單一執行檔，常用操作有短命令，�
 從 [Releases](https://github.com/fumirata/cd2/releases/latest) 下載對應系統的檔案即可使用，或用 Go 安裝：
 
 ```bash
-go install github.com/fumirata/cd2@latest
+go install github.com/fumirata/cd2/v2@latest
 ```
 
 Linux x86_64：
@@ -19,26 +19,40 @@ curl -fL -o /usr/local/bin/cd2 https://github.com/fumirata/cd2/releases/latest/d
 chmod 755 /usr/local/bin/cd2
 ```
 
-## 常用命令
+## 用法
 
 ```bash
-cd2 ls /115open
-cd2 find /115open 關鍵字
-cd2 get /115open/檔案 /hy-tmp      # 下載
-cd2 put 檔案 /115open/資料夾        # 上傳，存入網盤後才結束
-cd2 help                          # 全部命令
+cd2 ls -l /115open
+cd2 mkdir -p /115open/a/b
+cd2 put *.mkv /115open/a           # 上傳，存入網盤後才結束
+cd2 get /115open/a/檔案 /hy-tmp     # 下載
+cd2 cat /115open/a.tar | tar x
+cd2 mv /115open/舊名 /115open/新名
+cd2 rm -r /115open/a               # 移到回收站
+cd2 search 關鍵字 /115open | grep mkv
+cd2 token create 名稱              # 建立唯讀令牌並印出
 ```
 
-列表以 Tab 分隔，加 `--json` 輸出完整資料。`rm` 移到回收站，`rmperm` 永久刪除。
+`cd2 --help` 列出全部命令，`cd2 命令 --help` 查看選項。介面遵循 *nix 慣例：
+
+- 網盤路徑一律是完整路徑，例如 `/115open/a`。
+- 成功時不輸出訊息。錯誤寫到標準錯誤，結束碼 0 是成功、1 是失敗、2 是用法錯誤。
+- 結果每行一筆，欄位以 Tab 分隔，沒有標題。`token ls` 加 `-l` 才會顯示令牌本身。需要 JSON 時改用 `cd2 api`。
+- 短選項可以合寫（`-rf`），`--` 之後都不是選項。
+- 處理資料夾時，`rm` 和 `cp` 要加 `-r`。
+- `cp` 和 `mv` 不會取代同名檔案，除非加 `-f`；同名資料夾一律不取代。
+- `cp`、`mv` 和 `put` 等到真正完成才結束，中斷後伺服器仍可能繼續傳輸。
 
 ## 任意 API
 
 ```bash
-cd2 api offline                   # 搜尋方法
-cd2 api AddOfflineFiles           # 查看說明與欄位
-cd2 AddOfflineFiles urls='magnet:?xt=...' toFolder=/115open/下載
-echo '{"path":"/115open"}' | cd2 GetSubFiles -
+cd2 api --list offline                                     # 搜尋方法
+cd2 api CreateFolder --help                                # 查看欄位
+cd2 api CreateFolder parentPath=/115open folderName=a      # 呼叫
+echo '{"path":"/115open"}' | cd2 api GetSubFiles -         # 從標準輸入讀取 JSON
 ```
+
+不加 `--help` 就會真的執行。刪除、登出、關閉服務等難以復原的方法會先詢問；在腳本裡無法詢問，必須加 `-y`，例如 `cd2 api -y ShutdownService`。
 
 - 巢狀欄位寫 `a.b=值`，重複同一個列表欄位會累加，也可以直接給 JSON 值。
 - 密碼等敏感內容請用 `-` 從標準輸入傳入，避免出現在程序列表。
@@ -52,9 +66,9 @@ echo '{"path":"/115open"}' | cd2 GetSubFiles -
 
 ## 注意
 
-- `mkdir` 會自動建立不存在的上層資料夾。
-- `find` 會讓網盤根目錄出現虛擬的 `[Search]關鍵字` 資料夾，重啟服務後消失。
-- 上鎖的加密資料夾顯示為 `….cdcrypto`，`unlock` 要用這個路徑。
+- `search` 會在搜尋的資料夾裡留下虛擬的 `[Search]關鍵字` 資料夾，重啟服務後消失。剛上傳的檔案可能要等幾秒才搜得到。
+- 上鎖的加密資料夾顯示為 `….cdcrypto`，`unlock` 要用這個路徑，密碼從標準輸入讀取。
+- 在 Windows 的 Git Bash 裡，要先執行 `export MSYS_NO_PATHCONV=1`，否則網盤路徑會被改寫成本機路徑。
 
 ## 開發
 
@@ -65,7 +79,7 @@ go test .
 
 推送 `v1.2.3` 這樣的標籤，GitHub Actions 就會測試、編譯並發布。
 
-`clouddrive.proto` 是 [CloudDrive2 官方](https://www.clouddrive2.com/api/CloudDrive2_gRPC_API_Guide.html)的 API 定義。更新 API 時，換掉這個檔案 再重新編譯即可。常用命令是 `commands.go` 裡的一張表，測試會檢查它與 API 定義是否一致。
+`clouddrive.proto` 是 [CloudDrive2 官方](https://www.clouddrive2.com/api/CloudDrive2_gRPC_API_Guide.html)的 API 定義。更新 API 時，換掉這個檔案再重新編譯即可。
 
 ## 授權
 

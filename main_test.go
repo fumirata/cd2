@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 )
 
@@ -38,57 +37,6 @@ func wantJSON(t *testing.T, m proto.Message, want string) {
 }
 
 func isUsage(err error) bool { u := usageError(""); return errors.As(err, &u) }
-
-// Every command must match the API: method, request fields, flags, columns.
-func TestCommandsMatchAPI(t *testing.T) {
-	a := mustAPI(t)
-	for _, c := range commands {
-		m := a.method(c.method)
-		if m == nil {
-			t.Errorf("%s: no method %s", c.name, c.method)
-			continue
-		}
-		if a.method(c.name) != nil {
-			t.Errorf("%s hides an API method", c.name)
-		}
-		pairs := c.defaults
-		for _, f := range strings.Fields(c.fields) {
-			pairs = append(pairs, strings.TrimSuffix(f, "+")+"=x")
-		}
-		if _, err := newRequest(m.Input(), pairs); err != nil {
-			t.Errorf("%s: %v", c.name, err)
-		}
-		for _, f := range strings.Fields(c.flags) {
-			_, field, _ := strings.Cut(f, "=")
-			if findField(m.Input(), strings.TrimSuffix(field, ".")) == nil {
-				t.Errorf("%s: no request field for %s", c.name, f)
-			}
-		}
-		if c.list == "" {
-			continue
-		}
-		list := m.Output().Fields().ByJSONName(c.list)
-		if list == nil || !list.IsList() {
-			t.Errorf("%s: no list %s", c.name, c.list)
-			continue
-		}
-		for _, col := range strings.Fields(c.cols) {
-			field, _, _ := strings.Cut(col, "?")
-			d := list.Message()
-			for _, part := range strings.Split(field, ".") {
-				var f protoreflect.FieldDescriptor
-				if d != nil {
-					f = d.Fields().ByJSONName(part)
-				}
-				if f == nil {
-					t.Errorf("%s: no column %s", c.name, col)
-					break
-				}
-				d = f.Message()
-			}
-		}
-	}
-}
 
 // Every method can be built, described and encoded.
 func TestEveryMethod(t *testing.T) {
@@ -146,38 +94,6 @@ func TestNewRequest(t *testing.T) {
 	}
 	if _, err := build("CopyFile", "conflictPolicy=nope"); !isUsage(err) {
 		t.Errorf("bad enum: got %v", err)
-	}
-}
-
-func TestParse(t *testing.T) {
-	isBool := func(f string) bool { return f == "forceRefresh" }
-	for _, c := range []struct{ line, want string }{
-		{"ls /a --refresh", "forceRefresh=true path=/a"},
-		{"cp /a --policy skip /b /d", "conflictPolicy=skip theFilePaths=/a theFilePaths=/b destPath=/d"},
-		{"cp /a /d", "theFilePaths=/a destPath=/d conflictPolicy=Rename"},
-		{"rm -- --odd", "path=--odd"},
-		{"token-create n --perm allow_list", "permissions.allow_list=true friendlyName=n rootDir=/"},
-	} {
-		f := strings.Fields(c.line)
-		got, _, err := findCommand(f[0]).parse(f[1:], isBool)
-		if s := strings.Join(got, " "); err != nil || s != c.want {
-			t.Errorf("%s: got %q, %v", c.line, s, err)
-		}
-	}
-	for _, bad := range []string{"ls", "ls /a /b", "ls /a --nope", "cp /a", "cp /a /b --policy", "ls /a --json=1"} {
-		f := strings.Fields(bad)
-		if _, _, err := findCommand(f[0]).parse(f[1:], isBool); !isUsage(err) {
-			t.Errorf("%s: want usage error, got %v", bad, err)
-		}
-	}
-}
-
-func TestRow(t *testing.T) {
-	c := command{cols: "name isDirectory?dir:file missing b.d.p"}
-	item := map[string]any{"name": "x", "isDirectory": true,
-		"b": map[string]any{"d": []any{map[string]any{"p": "1"}, map[string]any{"p": "2"}}}}
-	if got := c.row(item); got != "x\tdir\t-\t1,2" {
-		t.Errorf("got %q", got)
 	}
 }
 
