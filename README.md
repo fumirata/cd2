@@ -66,3 +66,7 @@ go test .
 推送 `v1.2.3` 這樣的標籤，GitHub Actions 就會測試、編譯並發布。
 
 `clouddrive.proto` 是 [CloudDrive2 官方](https://www.clouddrive2.com/api/CloudDrive2_gRPC_API_Guide.html)的 API 定義。更新 API 時，換掉這個檔案 再重新編譯即可。常用命令是 `commands.go` 裡的一張表，測試會檢查它與 API 定義是否一致。
+
+## 授權
+
+[MIT](LICENSE)。`clouddrive.proto` 來自 CloudDrive2 官方，不在此授權範圍內。
